@@ -1,14 +1,21 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { agent, connect, getDeltaConfigPath } from "./delta.agent.js";
+import { agent, connect, detectPlatform, getDeltaConfigPath, getDeltaInstallDir } from "./delta.agent.js";
 
 test("delta agent definition metadata", () => {
   assert.equal(agent.id, "delta");
   assert.equal(agent.name, "Delta");
+  assert.equal(agent.bin, "delta");
   assert.equal(agent.format, "json");
   assert.equal(agent.model, "portable.profiles.worker.model");
   assert.deepEqual(agent.ua, ["delta", "zed"]);
   assert.ok(agent.config.includes("settings.json"));
+  // `dir` is what keeps the row visible when the CLI is not on PATH, so it must
+  // be a plain string and never an array or an empty string.
+  if (agent.dir !== undefined) {
+    assert.equal(typeof agent.dir, "string");
+    assert.notEqual(agent.dir, "");
+  }
 });
 
 test("delta agent library configuration bridges ~/.agents", () => {
@@ -18,7 +25,7 @@ test("delta agent library configuration bridges ~/.agents", () => {
   assert.equal(agent.library.mcpFormat, "zed");
 });
 
-test("delta config path detects Windows and POSIX via stack traces", () => {
+test("delta config path detects Windows via stack traces", () => {
   // Windows backslash stack trace
   const winStack = "Error\n    at packages\\delta\\delta.agent.js:15:17";
   assert.equal(getDeltaConfigPath(winStack), "~/AppData/Roaming/delta/settings.json");
@@ -30,15 +37,55 @@ test("delta config path detects Windows and POSIX via stack traces", () => {
   // Windows drive letter with forward slash (as normalized by Go/MoeJS)
   const winForwardDriveStack = "Error\n    at C:/magpie/packages/delta/delta.agent.js:15:17";
   assert.equal(getDeltaConfigPath(winForwardDriveStack), "~/AppData/Roaming/delta/settings.json");
+});
 
-  // macOS / Linux POSIX stack trace (without backslash or drive letter)
-  const posixStack = "Error\n    at /home/runner/work/magpie/packages/delta/delta.agent.js:15:17";
-  const stackHasWindows =
-    posixStack.includes("\\") ||
-    posixStack.includes(":\\") ||
-    posixStack.includes(":/") ||
-    /^[a-zA-Z]:/.test(posixStack);
-  assert.equal(stackHasWindows, false);
+test("delta config path detects macOS under /Users, /private and /var/folders", () => {
+  for (const stack of [
+    "Error\n    at /Users/mikan/plugins/delta.agent.js:15:17",
+    "Error\n    at file:///Users/mikan/plugins/delta.agent.js:15:17",
+    "Error\n    at /private/var/folders/xy/T/tmp123/plugins/delta.agent.js:15:17",
+  ]) {
+    assert.equal(
+      getDeltaConfigPath(stack),
+      "~/Library/Application Support/Delta/settings.json",
+      stack,
+    );
+  }
+});
+
+test("delta config path falls back to Linux elsewhere", () => {
+  for (const stack of [
+    "Error\n    at /home/runner/work/magpie/packages/delta/delta.agent.js:15:17",
+    "Error\n    at /opt/magpie/plugins/delta.agent.js:15:17",
+    "",
+  ]) {
+    assert.equal(getDeltaConfigPath(stack), "~/.config/delta/settings.json", stack);
+  }
+});
+
+test("detectPlatform names the three platforms and never sees a POSIX path as Windows", () => {
+  assert.equal(detectPlatform("Error\n    at C:/magpie/delta.agent.js:1:1"), "win32");
+  assert.equal(detectPlatform("Error\n    at packages\\delta\\delta.agent.js:1:1"), "win32");
+  assert.equal(detectPlatform("Error\n    at /Users/mikan/delta.agent.js:1:1"), "darwin");
+  assert.equal(detectPlatform("Error\n    at /home/runner/delta.agent.js:1:1"), "linux");
+  // A POSIX path that merely mentions a drive letter mid-string is not Windows.
+  assert.equal(detectPlatform("Error\n    at /home/x/C:/weird/delta.agent.js:1:1"), "linux");
+});
+
+test("delta install dir covers the platforms whose app bundle magpie can find", () => {
+  assert.equal(getDeltaInstallDir("Error\n    at C:/magpie/delta.agent.js:1:1"), "~/AppData/Local/Programs/Delta");
+  assert.equal(getDeltaInstallDir("Error\n    at /Users/mikan/delta.agent.js:1:1"), "/Applications/Delta.app");
+  // Linux ships no bundle: undefined leaves `bin` to decide, as magpie documents.
+  assert.equal(getDeltaInstallDir("Error\n    at /home/runner/delta.agent.js:1:1"), undefined);
+});
+
+test("delta config path uses the host platform when importing the plugin", () => {
+  const expected = process.platform === "win32"
+    ? "~/AppData/Roaming/delta/settings.json"
+    : process.platform === "darwin"
+      ? "~/Library/Application Support/Delta/settings.json"
+      : "~/.config/delta/settings.json";
+  assert.equal(agent.config, expected);
 });
 
 test("delta connect returns valid Delta schema without leaking env or subagents", () => {
